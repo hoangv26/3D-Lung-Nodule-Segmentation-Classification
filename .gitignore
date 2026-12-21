@@ -1,0 +1,42 @@
+# Python / Jupyter
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Data & Medical Images (never commit raw or processed CT scans)
+data/
+*.dcm
+*.nii
+*.nii.gz
+*.mhd
+*.raw
+*.npy
+*.npz
+lidc_raw/
+processed/
+
+# Model Checkpoints & Logs
+*.pth
+*.pt
+*.ckpt
+*.onnx
+checkpoints/
+outputs/
+logs/
+runs/
+wandb/
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
