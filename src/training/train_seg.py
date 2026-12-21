@@ -20,6 +20,7 @@ from monai.transforms import (
     Spacingd,
 )
 
+from src.evaluation.visualize import plot_training_curves, save_seg_sample_overlay
 from src.models.networks import build_segmentation_model
 
 
@@ -36,6 +37,7 @@ def train_segmentation(
     weight_decay: float = 1e-5,
     val_interval: int = 2,
     train_split: float = 0.8,
+    plot_dir: str = "outputs",
 ) -> Tuple[list, list]:
     """Train 3D U-Net on NIfTI volumes/masks and save best checkpoint."""
     os.makedirs(out_dir, exist_ok=True)
@@ -96,6 +98,7 @@ def train_segmentation(
 
     best_dice = 0.0
     ckpt_path = os.path.join(out_dir, "best_3d_unet.pth")
+    train_losses, val_epochs, val_dices = [], [], []
 
     for epoch in range(1, epochs + 1):
         model.train()
@@ -118,6 +121,7 @@ def train_segmentation(
             epoch_loss += loss.item()
 
         epoch_loss /= max(1, len(train_loader))
+        train_losses.append(epoch_loss)
 
         if epoch % val_interval == 0 or epoch == epochs:
             model.eval()
@@ -134,6 +138,8 @@ def train_segmentation(
                     v_lbl = [post_label(i) for i in decollate_batch(v_lbl)]
                     dice_metric(y_pred=v_out, y=v_lbl)
             val_dice = dice_metric.aggregate().item()
+            val_epochs.append(epoch)
+            val_dices.append(val_dice)
             if val_dice >= best_dice:
                 best_dice = val_dice
                 torch.save(model.state_dict(), ckpt_path)
@@ -142,4 +148,23 @@ def train_segmentation(
             print(f"[Seg] Epoch {epoch:02d}/{epochs} | Train Loss: {epoch_loss:.4f}")
 
     print(f"Saved best 3D U-Net (Val Dice={best_dice:.4f}) to {ckpt_path}")
+    plot_training_curves(
+        epochs=list(range(1, epochs + 1)),
+        train_losses=train_losses,
+        val_epochs=val_epochs,
+        val_metrics=val_dices,
+        metric_name="Dice",
+        title="3D U-Net Segmentation",
+        save_path=os.path.join(plot_dir, "seg_training_curves.png"),
+    )
+    save_seg_sample_overlay(
+        model=model,
+        val_file=val_files[0],
+        target_spacing=target_spacing,
+        hu_min=hu_min,
+        hu_max=hu_max,
+        patch_size=patch_size,
+        save_path=os.path.join(plot_dir, "seg_prediction_sample.png"),
+        device=device,
+    )
     return train_pids, val_pids

@@ -9,6 +9,7 @@ import torch
 from sklearn.metrics import roc_auc_score
 from torch.utils.data import DataLoader, Dataset
 
+from src.evaluation.visualize import plot_training_curves
 from src.models.networks import build_classification_model
 
 
@@ -60,6 +61,7 @@ def train_classification(
     epochs: int = 20,
     lr: float = 1e-4,
     weight_decay: float = 1e-4,
+    plot_dir: str = "outputs",
 ) -> None:
     """Train 3D DenseNet-121 using patient-level splits to prevent data leakage."""
     os.makedirs(out_dir, exist_ok=True)
@@ -90,6 +92,7 @@ def train_classification(
 
     ckpt_path = os.path.join(out_dir, "best_3d_densenet.pth")
     best_auc = -1.0
+    train_losses, val_epochs, val_aucs = [], [], []
 
     for epoch in range(1, epochs + 1):
         model.train()
@@ -122,6 +125,20 @@ def train_classification(
             torch.save(model.state_dict(), ckpt_path)
 
         auc_str = f"{auc_val:.4f}" if auc_val is not None else "N/A (single class in val)"
-        print(f"[Cls] Epoch {epoch:02d}/{epochs} | Train Loss: {tr_loss / max(1, len(train_loader)):.4f} | Val AUC-ROC: {auc_str}")
+        avg_tr_loss = tr_loss / max(1, len(train_loader))
+        train_losses.append(avg_tr_loss)
+        if auc_val is not None:
+            val_epochs.append(epoch)
+            val_aucs.append(auc_val)
+        print(f"[Cls] Epoch {epoch:02d}/{epochs} | Train Loss: {avg_tr_loss:.4f} | Val AUC-ROC: {auc_str}")
 
+    plot_training_curves(
+        epochs=list(range(1, epochs + 1)),
+        train_losses=train_losses,
+        val_epochs=val_epochs,
+        val_metrics=val_aucs,
+        metric_name="AUC-ROC",
+        title="3D DenseNet-121 Classification",
+        save_path=os.path.join(plot_dir, "cls_training_curves.png"),
+    )
     print(f"Saved 3D DenseNet-121 checkpoint to {ckpt_path}")
