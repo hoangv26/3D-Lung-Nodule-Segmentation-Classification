@@ -1,13 +1,14 @@
-"""Train 3D U-Net segmentation model using MONAI."""
+"""Train 3D U-Net segmentation model using MONAI with disk caching, resume, and early stopping."""
 
+import json
 import os
-from typing import Tuple
+from typing import List, Optional, Tuple
 import pandas as pd
 import torch
-from monai.data import CacheDataset, DataLoader, decollate_batch
+from monai.data import DataLoader, Dataset, PersistentDataset, decollate_batch
 from monai.inferers import sliding_window_inference
 from monai.losses import DiceCELoss
-from monai.metrics import DiceMetric
+from monai.metrics import ConfusionMatrixMetric, DiceMetric
 from monai.transforms import (
     AsDiscrete,
     Compose,
@@ -15,13 +16,59 @@ from monai.transforms import (
     LoadImaged,
     RandCropByPosNegLabeld,
     RandFlipd,
+    RandGaussianNoised,
     RandRotate90d,
+    RandScaleIntensityd,
+    RandShiftIntensityd,
     ScaleIntensityRanged,
     Spacingd,
 )
 
 from src.evaluation.visualize import plot_training_curves, save_seg_sample_overlay
 from src.models.networks import build_segmentation_model
+
+
+def _make_dataset(files: list, transform: Compose, cache_dir: Optional[str]):
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+        return PersistentDataset(data=files, transform=transform, cache_dir=cache_dir)
+    return Dataset(data=files, transform=transform)
+
+
+def _evaluate_seg(
+    model: torch.nn.Module,
+    loader: DataLoader,
+    patch_size: Tuple[int, int, int],
+    device: torch.device,
+    use_amp: bool,
+    post_pred: AsDiscrete,
+    post_label: AsDiscrete,
+) -> Tuple[float, float]:
+    dice_metric = DiceMetric(include_background=False, reduction="mean")
+    cm_metric = ConfusionMatrixMetric(
+        include_background=False,
+        metric_name="sensitivity",
+        reduction="mean",
+    )
+    model.eval()
+    with torch.no_grad():
+        for batch in loader:
+            v_in, v_lbl = batch["image"].to(device), batch["label"].to(device)
+            if use_amp:
+                with torch.amp.autocast("cuda"):
+                    v_out = sliding_window_inference(v_in, patch_size, 2, model)
+            else:
+                v_out = sliding_window_inference(v_in, patch_size, 2, model)
+            v_out_post = [post_pred(i) for i in decollate_batch(v_out)]
+            v_lbl_post = [post_label(i) for i in decollate_batch(v_lbl)]
+            dice_metric(y_pred=v_out_post, y=v_lbl_post)
+            cm_metric(y_pred=v_out_post, y=v_lbl_post)
+
+    dice = float(dice_metric.aggregate().item())
+    sens = float(cm_metric.aggregate()[0].item())
+    dice_metric.reset()
+    cm_metric.reset()
+    return dice, sens
 
 
 def train_segmentation(
@@ -32,28 +79,45 @@ def train_segmentation(
     hu_max: float = 400.0,
     patch_size: Tuple[int, int, int] = (96, 96, 96),
     batch_size: int = 2,
-    epochs: int = 20,
+    num_workers: int = 2,
+    epochs: int = 40,
     lr: float = 1e-3,
-    weight_decay: float = 1e-5,
+    weight_decay: float = 1e-4,
     val_interval: int = 2,
+    patience: int = 10,
     train_split: float = 0.8,
+    train_pids: Optional[List[str]] = None,
+    val_pids: Optional[List[str]] = None,
+    test_pids: Optional[List[str]] = None,
+    cache_dir: Optional[str] = None,
+    resume: bool = False,
     plot_dir: str = "outputs",
 ) -> Tuple[list, list]:
-    """Train 3D U-Net on NIfTI volumes/masks and save best checkpoint."""
+    """Train 3D U-Net on NIfTI volumes/masks with disk caching and anti-overfitting regularization."""
     os.makedirs(out_dir, exist_ok=True)
-    records = seg_df.to_dict(orient="records")
-    if len(records) < 2:
-        raise ValueError("Need at least 2 scans to split into train and validation.")
+    os.makedirs(plot_dir, exist_ok=True)
+    df = seg_df.copy()
+    df["patient_id"] = df["patient_id"].astype(str)
 
-    split_idx = max(1, min(len(records) - 1, int(len(records) * train_split)))
-    train_recs = records[:split_idx]
-    val_recs = records[split_idx:]
-    train_pids = [r["patient_id"] for r in train_recs]
-    val_pids = [r["patient_id"] for r in val_recs]
+    if train_pids is None or val_pids is None:
+        records = df.to_dict(orient="records")
+        if len(records) < 2:
+            raise ValueError("Need at least 2 scans to split into train and validation.")
+        split_idx = max(1, min(len(records) - 1, int(len(records) * train_split)))
+        train_df = df.iloc[:split_idx]
+        val_df = df.iloc[split_idx:]
+        test_df = pd.DataFrame(columns=df.columns)
+        train_pids = train_df["patient_id"].tolist()
+        val_pids = val_df["patient_id"].tolist()
+    else:
+        train_df = df[df["patient_id"].isin(set(map(str, train_pids)))]
+        val_df = df[df["patient_id"].isin(set(map(str, val_pids)))]
+        test_df = df[df["patient_id"].isin(set(map(str, test_pids or [])))]
 
-    train_files = [{"image": r["image"], "label": r["label"]} for r in train_recs]
-    val_files = [{"image": r["image"], "label": r["label"]} for r in val_recs]
-    print(f"[Segmentation] Train scans: {len(train_files)} | Val scans: {len(val_files)}")
+    train_files = [{"image": r["image"], "label": r["label"]} for r in train_df.to_dict(orient="records")]
+    val_files = [{"image": r["image"], "label": r["label"]} for r in val_df.to_dict(orient="records")]
+    test_files = [{"image": r["image"], "label": r["label"]} for r in test_df.to_dict(orient="records")]
+    print(f"[Segmentation] Train: {len(train_files)} | Val: {len(val_files)} | Test: {len(test_files)}")
 
     train_transforms = Compose([
         LoadImaged(keys=["image", "label"]),
@@ -70,37 +134,64 @@ def train_segmentation(
             allow_smaller=True,
         ),
         RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
+        RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
+        RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
         RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3),
+        RandShiftIntensityd(keys=["image"], offsets=0.05, prob=0.3),
+        RandScaleIntensityd(keys=["image"], factors=0.08, prob=0.3),
+        RandGaussianNoised(keys=["image"], prob=0.2, mean=0.0, std=0.02),
     ])
 
-    val_transforms = Compose([
+    eval_transforms = Compose([
         LoadImaged(keys=["image", "label"]),
         EnsureChannelFirstd(keys=["image", "label"]),
         Spacingd(keys=["image", "label"], pixdim=target_spacing, mode=("bilinear", "nearest")),
         ScaleIntensityRanged(keys=["image"], a_min=hu_min, a_max=hu_max, b_min=0.0, b_max=1.0, clip=True),
     ])
 
-    train_ds = CacheDataset(data=train_files, transform=train_transforms, cache_rate=1.0)
-    val_ds = CacheDataset(data=val_files, transform=val_transforms, cache_rate=1.0)
-    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=2)
-    val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=2)
+    seg_cache_tr = os.path.join(cache_dir, "seg_train") if cache_dir else None
+    seg_cache_va = os.path.join(cache_dir, "seg_val") if cache_dir else None
+    seg_cache_te = os.path.join(cache_dir, "seg_test") if cache_dir else None
+
+    train_ds = _make_dataset(train_files, train_transforms, seg_cache_tr)
+    val_ds = _make_dataset(val_files, eval_transforms, seg_cache_va)
+    train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True, num_workers=num_workers)
+    val_loader = DataLoader(val_ds, batch_size=1, shuffle=False, num_workers=num_workers)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
     model = build_segmentation_model().to(device)
     loss_fn = DiceCELoss(to_onehot_y=True, softmax=True)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     scaler = torch.amp.GradScaler("cuda") if use_amp else None
 
-    dice_metric = DiceMetric(include_background=False, reduction="mean")
     post_pred = AsDiscrete(argmax=True, to_onehot=2)
     post_label = AsDiscrete(to_onehot=2)
 
-    best_dice = 0.0
-    ckpt_path = os.path.join(out_dir, "best_3d_unet.pth")
-    train_losses, val_epochs, val_dices = [], [], []
+    best_ckpt = os.path.join(out_dir, "best_3d_unet.pth")
+    last_ckpt = os.path.join(out_dir, "last_3d_unet.pth")
 
-    for epoch in range(1, epochs + 1):
+    start_epoch = 1
+    best_dice = -1.0
+    no_improve_checks = 0
+    train_losses, val_epochs, val_dices, val_sens_list = [], [], [], []
+
+    if resume and os.path.exists(last_ckpt):
+        state = torch.load(last_ckpt, map_location=device, weights_only=False)
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        scheduler.load_state_dict(state["scheduler"])
+        start_epoch = int(state["epoch"]) + 1
+        best_dice = float(state.get("best_dice", -1.0))
+        no_improve_checks = int(state.get("no_improve_checks", 0))
+        train_losses = state.get("train_losses", [])
+        val_epochs = state.get("val_epochs", [])
+        val_dices = state.get("val_dices", [])
+        val_sens_list = state.get("val_sens_list", [])
+        print(f"[Seg] Resumed from epoch {start_epoch - 1} (best Val Dice={best_dice:.4f})")
+
+    for epoch in range(start_epoch, epochs + 1):
         model.train()
         epoch_loss = 0.0
         for batch in train_loader:
@@ -120,36 +211,77 @@ def train_segmentation(
                 optimizer.step()
             epoch_loss += loss.item()
 
+        scheduler.step()
         epoch_loss /= max(1, len(train_loader))
         train_losses.append(epoch_loss)
 
         if epoch % val_interval == 0 or epoch == epochs:
-            model.eval()
-            dice_metric.reset()
-            with torch.no_grad():
-                for val_batch in val_loader:
-                    v_in, v_lbl = val_batch["image"].to(device), val_batch["label"].to(device)
-                    if use_amp:
-                        with torch.amp.autocast("cuda"):
-                            v_out = sliding_window_inference(v_in, patch_size, 2, model)
-                    else:
-                        v_out = sliding_window_inference(v_in, patch_size, 2, model)
-                    v_out = [post_pred(i) for i in decollate_batch(v_out)]
-                    v_lbl = [post_label(i) for i in decollate_batch(v_lbl)]
-                    dice_metric(y_pred=v_out, y=v_lbl)
-            val_dice = dice_metric.aggregate().item()
+            val_dice, val_sens = _evaluate_seg(
+                model, val_loader, patch_size, device, use_amp, post_pred, post_label
+            )
             val_epochs.append(epoch)
             val_dices.append(val_dice)
-            if val_dice >= best_dice:
+            val_sens_list.append(val_sens)
+
+            if val_dice > best_dice:
                 best_dice = val_dice
-                torch.save(model.state_dict(), ckpt_path)
-            print(f"[Seg] Epoch {epoch:02d}/{epochs} | Train Loss: {epoch_loss:.4f} | Val Dice: {val_dice:.4f}")
+                no_improve_checks = 0
+                torch.save(model.state_dict(), best_ckpt)
+            else:
+                no_improve_checks += 1
+
+            print(
+                f"[Seg] Epoch {epoch:02d}/{epochs} | Train Loss: {epoch_loss:.4f} | "
+                f"Val Dice: {val_dice:.4f} | Val Sens: {val_sens:.4f}"
+            )
         else:
             print(f"[Seg] Epoch {epoch:02d}/{epochs} | Train Loss: {epoch_loss:.4f}")
 
-    print(f"Saved best 3D U-Net (Val Dice={best_dice:.4f}) to {ckpt_path}")
+        torch.save({
+            "epoch": epoch,
+            "model": model.state_dict(),
+            "optimizer": optimizer.state_dict(),
+            "scheduler": scheduler.state_dict(),
+            "best_dice": best_dice,
+            "no_improve_checks": no_improve_checks,
+            "train_losses": train_losses,
+            "val_epochs": val_epochs,
+            "val_dices": val_dices,
+            "val_sens_list": val_sens_list,
+        }, last_ckpt)
+
+        if patience > 0 and no_improve_checks >= patience:
+            print(f"[Seg] Early stopping triggered at epoch {epoch} (no improvement for {patience} val checks).")
+            break
+
+    # Load best weights for final test evaluation and visualization
+    if os.path.exists(best_ckpt):
+        model.load_state_dict(torch.load(best_ckpt, map_location=device, weights_only=True))
+
+    test_metrics = None
+    if len(test_files) > 0:
+        test_ds = _make_dataset(test_files, eval_transforms, seg_cache_te)
+        test_loader = DataLoader(test_ds, batch_size=1, shuffle=False, num_workers=num_workers)
+        t_dice, t_sens = _evaluate_seg(
+            model, test_loader, patch_size, device, use_amp, post_pred, post_label
+        )
+        test_metrics = {"dice": t_dice, "sensitivity": t_sens}
+        print(f"[Seg] TEST Set -> Dice: {t_dice:.4f} | Sensitivity: {t_sens:.4f}")
+
+    history = {
+        "train_losses": train_losses,
+        "val_epochs": val_epochs,
+        "val_dices": val_dices,
+        "val_sensitivity": val_sens_list,
+        "best_val_dice": best_dice,
+        "test_metrics": test_metrics,
+    }
+    with open(os.path.join(plot_dir, "seg_history.json"), "w", encoding="utf-8") as f:
+        json.dump(history, f, indent=2)
+
+    print(f"Saved best 3D U-Net (Val Dice={best_dice:.4f}) to {best_ckpt}")
     plot_training_curves(
-        epochs=list(range(1, epochs + 1)),
+        epochs=list(range(1, len(train_losses) + 1)),
         train_losses=train_losses,
         val_epochs=val_epochs,
         val_metrics=val_dices,

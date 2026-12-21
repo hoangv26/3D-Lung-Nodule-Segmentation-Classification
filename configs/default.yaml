@@ -4,6 +4,9 @@ data:
   num_scans: 20
   raw_dir: "/content/lidc_raw"
   processed_dir: "/content/processed"
+  cache_dir: "/content/monai_cache"
+  delete_raw: false
+  seed: 42
   consensus_level: 0.5
   benign_max_malignancy: 2.5
   malignant_min_malignancy: 3.5
@@ -13,18 +16,29 @@ preprocessing:
   hu_min: -1000.0
   hu_max: 400.0
 
+splits:
+  train_split: 0.7
+  val_split: 0.15
+  test_split: 0.15
+
 segmentation:
   patch_size: [96, 96, 96]
   batch_size: 2
-  epochs: 20
+  num_workers: 2
+  epochs: 40
   lr: 1.0e-3
-  weight_decay: 1.0e-5
+  weight_decay: 1.0e-4
   val_interval: 2
+  patience: 10
   train_split: 0.8
 
 classification:
   roi_size: 48
-  batch_size: 4
-  epochs: 20
+  jitter_voxels: 3
+  batch_size: 8
+  num_workers: 2
+  epochs: 40
   lr: 1.0e-4
-  weight_decay: 1.0e-4
+  weight_decay: 1.0e-3
+  label_smoothing: 0.05
+  patience: 12
