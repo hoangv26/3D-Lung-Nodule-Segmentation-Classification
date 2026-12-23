@@ -6,7 +6,17 @@ import matplotlib.pyplot as plt
 import numpy as np
 import torch
 from monai.inferers import sliding_window_inference
-from monai.transforms import Compose, EnsureChannelFirstd, LoadImaged, ScaleIntensityRanged, Spacingd
+from monai.transforms import (
+    Compose,
+    CropForegroundd,
+    DeleteItemsd,
+    EnsureChannelFirstd,
+    LoadImaged,
+    ScaleIntensityRanged,
+    Spacingd,
+)
+
+from src.preprocessing.lung_mask import ExtractLungMaskd
 
 
 def plot_training_curves(
@@ -49,19 +59,35 @@ def save_seg_sample_overlay(
     patch_size: tuple,
     save_path: str,
     device: Optional[torch.device] = None,
+    use_lung_mask: bool = True,
+    lung_hu_threshold: float = -320.0,
 ) -> None:
     """Run inference on one validation scan and save CT / GT / Prediction slice overlay."""
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     if device is None:
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    transforms = Compose([
+    t_list = [
         LoadImaged(keys=["image", "label"]),
         EnsureChannelFirstd(keys=["image", "label"]),
         Spacingd(keys=["image", "label"], pixdim=target_spacing, mode=("bilinear", "nearest")),
-        ScaleIntensityRanged(keys=["image"], a_min=hu_min, a_max=hu_max, b_min=0.0, b_max=1.0, clip=True),
-    ])
-    sample = transforms(val_file)
+    ]
+    if use_lung_mask:
+        t_list.extend([
+            ExtractLungMaskd(
+                keys=["image"],
+                mask_key="lung_mask",
+                hu_threshold=lung_hu_threshold,
+                hu_fill_value=hu_min,
+            ),
+            CropForegroundd(keys=["image", "label"], source_key="lung_mask", margin=16),
+            DeleteItemsd(keys=["lung_mask"]),
+        ])
+    t_list.append(
+        ScaleIntensityRanged(keys=["image"], a_min=hu_min, a_max=hu_max, b_min=0.0, b_max=1.0, clip=True)
+    )
+
+    sample = Compose(t_list)(val_file)
     img = sample["image"].unsqueeze(0).to(device)
     gt = sample["label"][0].cpu().numpy()
 

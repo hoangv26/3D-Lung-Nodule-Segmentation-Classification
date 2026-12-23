@@ -1,4 +1,4 @@
-"""Train 3D U-Net segmentation model using MONAI with disk caching, resume, and early stopping."""
+"""Train 3D U-Net segmentation model using MONAI with lung masking, disk cache, resume, and early stopping."""
 
 import json
 import os
@@ -7,11 +7,13 @@ import pandas as pd
 import torch
 from monai.data import DataLoader, Dataset, PersistentDataset, decollate_batch
 from monai.inferers import sliding_window_inference
-from monai.losses import DiceCELoss
+from monai.losses import DiceCELoss, DiceFocalLoss, TverskyLoss
 from monai.metrics import ConfusionMatrixMetric, DiceMetric
 from monai.transforms import (
     AsDiscrete,
     Compose,
+    CropForegroundd,
+    DeleteItemsd,
     EnsureChannelFirstd,
     LoadImaged,
     RandCropByPosNegLabeld,
@@ -26,6 +28,7 @@ from monai.transforms import (
 
 from src.evaluation.visualize import plot_training_curves, save_seg_sample_overlay
 from src.models.networks import build_segmentation_model
+from src.preprocessing.lung_mask import ExtractLungMaskd
 
 
 def _make_dataset(files: list, transform: Compose, cache_dir: Optional[str]):
@@ -33,6 +36,18 @@ def _make_dataset(files: list, transform: Compose, cache_dir: Optional[str]):
         os.makedirs(cache_dir, exist_ok=True)
         return PersistentDataset(data=files, transform=transform, cache_dir=cache_dir)
     return Dataset(data=files, transform=transform)
+
+
+def _build_seg_loss(loss_type: str) -> torch.nn.Module:
+    lt = loss_type.lower()
+    if lt == "dice_focal":
+        return DiceFocalLoss(to_onehot_y=True, softmax=True, lambda_dice=1.0, lambda_focal=1.0, gamma=2.0)
+    if lt == "tversky":
+        # alpha > beta penalizes False Positives harder to improve Dice on tiny nodules
+        return TverskyLoss(to_onehot_y=True, softmax=True, alpha=0.7, beta=0.3)
+    if lt == "dice_ce":
+        return DiceCELoss(to_onehot_y=True, softmax=True)
+    raise ValueError(f"Unsupported segmentation loss_type: {loss_type}")
 
 
 def _evaluate_seg(
@@ -85,6 +100,12 @@ def train_segmentation(
     weight_decay: float = 1e-4,
     val_interval: int = 2,
     patience: int = 10,
+    loss_type: str = "dice_focal",
+    use_lung_mask: bool = True,
+    lung_hu_threshold: float = -320.0,
+    num_samples: int = 4,
+    pos_weight: int = 3,
+    neg_weight: int = 1,
     train_split: float = 0.8,
     train_pids: Optional[List[str]] = None,
     val_pids: Optional[List[str]] = None,
@@ -93,7 +114,7 @@ def train_segmentation(
     resume: bool = False,
     plot_dir: str = "outputs",
 ) -> Tuple[list, list]:
-    """Train 3D U-Net on NIfTI volumes/masks with disk caching and anti-overfitting regularization."""
+    """Train 3D U-Net on NIfTI volumes/masks with lung parenchyma masking and disk caching."""
     os.makedirs(out_dir, exist_ok=True)
     os.makedirs(plot_dir, exist_ok=True)
     df = seg_df.copy()
@@ -117,41 +138,58 @@ def train_segmentation(
     train_files = [{"image": r["image"], "label": r["label"]} for r in train_df.to_dict(orient="records")]
     val_files = [{"image": r["image"], "label": r["label"]} for r in val_df.to_dict(orient="records")]
     test_files = [{"image": r["image"], "label": r["label"]} for r in test_df.to_dict(orient="records")]
-    print(f"[Segmentation] Train: {len(train_files)} | Val: {len(val_files)} | Test: {len(test_files)}")
+    print(
+        f"[Segmentation] Train: {len(train_files)} | Val: {len(val_files)} | Test: {len(test_files)} | "
+        f"LungMask={use_lung_mask} | Loss={loss_type}"
+    )
 
-    train_transforms = Compose([
+    base_transforms = [
         LoadImaged(keys=["image", "label"]),
         EnsureChannelFirstd(keys=["image", "label"]),
         Spacingd(keys=["image", "label"], pixdim=target_spacing, mode=("bilinear", "nearest")),
-        ScaleIntensityRanged(keys=["image"], a_min=hu_min, a_max=hu_max, b_min=0.0, b_max=1.0, clip=True),
-        RandCropByPosNegLabeld(
-            keys=["image", "label"],
-            label_key="label",
-            spatial_size=patch_size,
-            pos=2,
-            neg=1,
-            num_samples=2,
-            allow_smaller=True,
-        ),
-        RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
-        RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
-        RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
-        RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3),
-        RandShiftIntensityd(keys=["image"], offsets=0.05, prob=0.3),
-        RandScaleIntensityd(keys=["image"], factors=0.08, prob=0.3),
-        RandGaussianNoised(keys=["image"], prob=0.2, mean=0.0, std=0.02),
-    ])
+    ]
+    if use_lung_mask:
+        base_transforms.extend([
+            ExtractLungMaskd(
+                keys=["image"],
+                mask_key="lung_mask",
+                hu_threshold=lung_hu_threshold,
+                hu_fill_value=hu_min,
+            ),
+            CropForegroundd(keys=["image", "label"], source_key="lung_mask", margin=16),
+            DeleteItemsd(keys=["lung_mask"]),
+        ])
+    base_transforms.append(
+        ScaleIntensityRanged(keys=["image"], a_min=hu_min, a_max=hu_max, b_min=0.0, b_max=1.0, clip=True)
+    )
 
-    eval_transforms = Compose([
-        LoadImaged(keys=["image", "label"]),
-        EnsureChannelFirstd(keys=["image", "label"]),
-        Spacingd(keys=["image", "label"], pixdim=target_spacing, mode=("bilinear", "nearest")),
-        ScaleIntensityRanged(keys=["image"], a_min=hu_min, a_max=hu_max, b_min=0.0, b_max=1.0, clip=True),
-    ])
+    train_transforms = Compose(
+        base_transforms
+        + [
+            RandCropByPosNegLabeld(
+                keys=["image", "label"],
+                label_key="label",
+                spatial_size=patch_size,
+                pos=pos_weight,
+                neg=neg_weight,
+                num_samples=num_samples,
+                allow_smaller=True,
+            ),
+            RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
+            RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
+            RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=2),
+            RandRotate90d(keys=["image", "label"], prob=0.5, max_k=3),
+            RandShiftIntensityd(keys=["image"], offsets=0.05, prob=0.3),
+            RandScaleIntensityd(keys=["image"], factors=0.08, prob=0.3),
+            RandGaussianNoised(keys=["image"], prob=0.2, mean=0.0, std=0.02),
+        ]
+    )
+    eval_transforms = Compose(base_transforms)
 
-    seg_cache_tr = os.path.join(cache_dir, "seg_train") if cache_dir else None
-    seg_cache_va = os.path.join(cache_dir, "seg_val") if cache_dir else None
-    seg_cache_te = os.path.join(cache_dir, "seg_test") if cache_dir else None
+    cache_suffix = "_lm" if use_lung_mask else ""
+    seg_cache_tr = os.path.join(cache_dir, f"seg_train{cache_suffix}") if cache_dir else None
+    seg_cache_va = os.path.join(cache_dir, f"seg_val{cache_suffix}") if cache_dir else None
+    seg_cache_te = os.path.join(cache_dir, f"seg_test{cache_suffix}") if cache_dir else None
 
     train_ds = _make_dataset(train_files, train_transforms, seg_cache_tr)
     val_ds = _make_dataset(val_files, eval_transforms, seg_cache_va)
@@ -161,7 +199,7 @@ def train_segmentation(
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = device.type == "cuda"
     model = build_segmentation_model().to(device)
-    loss_fn = DiceCELoss(to_onehot_y=True, softmax=True)
+    loss_fn = _build_seg_loss(loss_type)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     scaler = torch.amp.GradScaler("cuda") if use_amp else None
@@ -254,7 +292,6 @@ def train_segmentation(
             print(f"[Seg] Early stopping triggered at epoch {epoch} (no improvement for {patience} val checks).")
             break
 
-    # Load best weights for final test evaluation and visualization
     if os.path.exists(best_ckpt):
         model.load_state_dict(torch.load(best_ckpt, map_location=device, weights_only=True))
 
@@ -275,6 +312,8 @@ def train_segmentation(
         "val_sensitivity": val_sens_list,
         "best_val_dice": best_dice,
         "test_metrics": test_metrics,
+        "use_lung_mask": use_lung_mask,
+        "loss_type": loss_type,
     }
     with open(os.path.join(plot_dir, "seg_history.json"), "w", encoding="utf-8") as f:
         json.dump(history, f, indent=2)
@@ -298,5 +337,7 @@ def train_segmentation(
         patch_size=patch_size,
         save_path=os.path.join(plot_dir, "seg_prediction_sample.png"),
         device=device,
+        use_lung_mask=use_lung_mask,
+        lung_hu_threshold=lung_hu_threshold,
     )
     return train_pids, val_pids

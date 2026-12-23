@@ -30,6 +30,12 @@ segmentation:
   weight_decay: 1.0e-4
   val_interval: 2
   patience: 10
+  loss_type: "dice_focal"
+  use_lung_mask: true
+  lung_hu_threshold: -320.0
+  num_samples: 4
+  pos_weight: 3
+  neg_weight: 1
   train_split: 0.8
 
 classification:
