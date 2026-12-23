@@ -160,14 +160,14 @@ def train_segmentation(
             CropForegroundd(keys=["image", "label"], source_key="lung_mask", margin=16),
             DeleteItemsd(keys=["lung_mask"]),
         ])
-    base_transforms.append(
-        ScaleIntensityRanged(keys=["image"], a_min=hu_min, a_max=hu_max, b_min=0.0, b_max=1.0, clip=True)
-    )
+    base_transforms.extend([
+        ScaleIntensityRanged(keys=["image"], a_min=hu_min, a_max=hu_max, b_min=0.0, b_max=1.0, clip=True),
+        SpatialPadd(keys=["image", "label"], spatial_size=patch_size, mode="constant"),
+    ])
 
     train_transforms = Compose(
         base_transforms
         + [
-            SpatialPadd(keys=["image", "label"], spatial_size=patch_size, mode="constant"),
             RandCropByPosNegLabeld(
                 keys=["image", "label"],
                 label_key="label",
@@ -188,7 +188,7 @@ def train_segmentation(
     )
     eval_transforms = Compose(base_transforms)
 
-    cache_suffix = "_lm" if use_lung_mask else ""
+    cache_suffix = "_lm_pad" if use_lung_mask else "_pad"
     seg_cache_tr = os.path.join(cache_dir, f"seg_train{cache_suffix}") if cache_dir else None
     seg_cache_va = os.path.join(cache_dir, f"seg_val{cache_suffix}") if cache_dir else None
     seg_cache_te = os.path.join(cache_dir, f"seg_test{cache_suffix}") if cache_dir else None
