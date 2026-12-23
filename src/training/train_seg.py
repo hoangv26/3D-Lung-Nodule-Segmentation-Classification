@@ -188,7 +188,7 @@ def train_segmentation(
     )
     eval_transforms = Compose(base_transforms)
 
-    cache_suffix = "_lm_pad" if use_lung_mask else "_pad"
+    cache_suffix = "_lm_v2" if use_lung_mask else "_pad"
     seg_cache_tr = os.path.join(cache_dir, f"seg_train{cache_suffix}") if cache_dir else None
     seg_cache_va = os.path.join(cache_dir, f"seg_val{cache_suffix}") if cache_dir else None
     seg_cache_te = os.path.join(cache_dir, f"seg_test{cache_suffix}") if cache_dir else None
