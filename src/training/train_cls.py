@@ -38,62 +38,84 @@ class NoduleROIDataset(Dataset):
         self.hu_max = hu_max
         self.is_train = is_train
         self.jitter_voxels = jitter_voxels if is_train else 0
+        self._cache: Dict[int, np.ndarray] = {}
+        self._preload_rois()
 
     def __len__(self) -> int:
         return len(self.df)
 
-    def _extract_isotropic_roi(self, row: pd.Series) -> np.ndarray:
-        vol_path = os.path.join(self.processed_dir, f"{row['patient_id']}_vol.nii.gz")
-        img = nib.load(vol_path)
-        vol = np.asarray(img.dataobj, dtype=np.float32)
+    def _preload_rois(self) -> None:
+        """Pre-extract small isotropic local boxes grouped by patient so Drive .nii.gz is read only once."""
+        # Sort access by patient_id so each patient volume is decompressed once
+        margin_mm = self.half + max(self.jitter_voxels, 4) + 2
+        box_size = margin_mm * 2
+        grouped = self.df.groupby("patient_id", sort=False)
 
-        if {"spacing_x", "spacing_y", "spacing_z"}.issubset(row.index):
-            spacing = np.array(
-                [float(row["spacing_x"]), float(row["spacing_y"]), float(row["spacing_z"])],
-                dtype=np.float32,
-            )
-        else:
-            spacing = np.array(img.header.get_zooms()[:3], dtype=np.float32)
+        for pid, group in grouped:
+            vol_path = os.path.join(self.processed_dir, f"{pid}_vol.nii.gz")
+            img = nib.load(vol_path)
+            vol = np.asarray(img.dataobj, dtype=np.float32)
+            hdr_spacing = np.array(img.header.get_zooms()[:3], dtype=np.float32)
 
-        # Avoid divide-by-zero if any header value is invalid
-        spacing = np.where(spacing > 0, spacing, 1.0)
-        zoom_factors = spacing / self.target_spacing
+            for idx, row in group.iterrows():
+                if {"spacing_x", "spacing_y", "spacing_z"}.issubset(row.index):
+                    spacing = np.array(
+                        [float(row["spacing_x"]), float(row["spacing_y"]), float(row["spacing_z"])],
+                        dtype=np.float32,
+                    )
+                else:
+                    spacing = hdr_spacing
 
-        # Random center shift in target-spacing mm (prevents memorizing centered nodules)
+                spacing = np.where(spacing > 0, spacing, 1.0)
+                zoom_factors = spacing / self.target_spacing
+
+                half_raw = np.ceil(margin_mm / spacing).astype(int)
+                center = np.array([int(row["cx"]), int(row["cy"]), int(row["cz"])], dtype=int)
+
+                starts = center - half_raw
+                ends = center + half_raw
+                pad_before = np.maximum(0, -starts)
+                pad_after = np.maximum(0, ends - np.array(vol.shape))
+
+                c_starts = np.maximum(0, starts)
+                c_ends = np.minimum(np.array(vol.shape), ends)
+                local = vol[c_starts[0]:c_ends[0], c_starts[1]:c_ends[1], c_starts[2]:c_ends[2]]
+
+                if np.any(pad_before > 0) or np.any(pad_after > 0):
+                    local = np.pad(
+                        local,
+                        tuple((int(pad_before[i]), int(pad_after[i])) for i in range(3)),
+                        mode="constant",
+                        constant_values=self.hu_min,
+                    )
+
+                local = np.clip(local, self.hu_min, self.hu_max)
+                local = (local - self.hu_min) / (self.hu_max - self.hu_min)
+                local_iso = zoom(local, zoom=zoom_factors, order=1).astype(np.float32)
+
+                # Store compact centered cube (float16 saves RAM while keeping precision for CT)
+                c = np.array(local_iso.shape, dtype=int) // 2
+                pad_iso = np.pad(
+                    local_iso,
+                    ((margin_mm, margin_mm), (margin_mm, margin_mm), (margin_mm, margin_mm)),
+                    mode="constant",
+                    constant_values=0.0,
+                )
+                cp = c + margin_mm
+                cube = pad_iso[
+                    cp[0] - margin_mm : cp[0] - margin_mm + box_size,
+                    cp[1] - margin_mm : cp[1] - margin_mm + box_size,
+                    cp[2] - margin_mm : cp[2] - margin_mm + box_size,
+                ]
+                self._cache[int(idx)] = np.ascontiguousarray(cube, dtype=np.float16)
+
+    def _extract_isotropic_roi(self, idx: int) -> np.ndarray:
+        local_iso = self._cache[idx].astype(np.float32)
         jitter = (
             np.random.randint(-self.jitter_voxels, self.jitter_voxels + 1, size=3)
             if self.is_train and self.jitter_voxels > 0
             else np.zeros(3, dtype=np.int32)
         )
-
-        # Crop a tight local box in raw voxel coordinates before resampling (much faster & low RAM)
-        margin_mm = self.half + self.jitter_voxels + 4
-        half_raw = np.ceil(margin_mm / spacing).astype(int)
-        center = np.array([int(row["cx"]), int(row["cy"]), int(row["cz"])], dtype=int)
-
-        starts = center - half_raw
-        ends = center + half_raw
-        pad_before = np.maximum(0, -starts)
-        pad_after = np.maximum(0, ends - np.array(vol.shape))
-
-        c_starts = np.maximum(0, starts)
-        c_ends = np.minimum(np.array(vol.shape), ends)
-        local = vol[c_starts[0]:c_ends[0], c_starts[1]:c_ends[1], c_starts[2]:c_ends[2]]
-
-        if np.any(pad_before > 0) or np.any(pad_after > 0):
-            local = np.pad(
-                local,
-                tuple((int(pad_before[i]), int(pad_after[i])) for i in range(3)),
-                mode="constant",
-                constant_values=self.hu_min,
-            )
-
-        local = np.clip(local, self.hu_min, self.hu_max)
-        local = (local - self.hu_min) / (self.hu_max - self.hu_min)
-
-        local_iso = zoom(local, zoom=zoom_factors, order=1).astype(np.float32)
-
-        # Center crop exact roi_size^3 with optional jitter
         iso_center = np.array(local_iso.shape, dtype=int) // 2 + jitter
         p = self.half
         roi_pad = np.pad(local_iso, ((p, p), (p, p), (p, p)), mode="constant", constant_values=0.0)
@@ -103,7 +125,6 @@ class NoduleROIDataset(Dataset):
             ic[1] - p : ic[1] - p + self.roi_size,
             ic[2] - p : ic[2] - p + self.roi_size,
         ]
-        # Safety guarantee in case of extreme edge rounding
         if roi.shape != (self.roi_size, self.roi_size, self.roi_size):
             out = np.zeros((self.roi_size, self.roi_size, self.roi_size), dtype=np.float32)
             s = [min(roi.shape[i], self.roi_size) for i in range(3)]
@@ -128,7 +149,7 @@ class NoduleROIDataset(Dataset):
 
     def __getitem__(self, idx: int):
         row = self.df.iloc[idx]
-        roi = self._extract_isotropic_roi(row)
+        roi = self._extract_isotropic_roi(idx)
         if self.is_train:
             roi = self._augment(roi)
         return torch.from_numpy(roi).unsqueeze(0), torch.tensor(int(row["label"]), dtype=torch.long)

@@ -24,6 +24,7 @@ from monai.transforms import (
     RandShiftIntensityd,
     ScaleIntensityRanged,
     Spacingd,
+    SpatialPadd,
 )
 
 from src.evaluation.visualize import plot_training_curves, save_seg_sample_overlay
@@ -166,6 +167,7 @@ def train_segmentation(
     train_transforms = Compose(
         base_transforms
         + [
+            SpatialPadd(keys=["image", "label"], spatial_size=patch_size, mode="constant"),
             RandCropByPosNegLabeld(
                 keys=["image", "label"],
                 label_key="label",
@@ -173,7 +175,7 @@ def train_segmentation(
                 pos=pos_weight,
                 neg=neg_weight,
                 num_samples=num_samples,
-                allow_smaller=True,
+                allow_smaller=False,
             ),
             RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=0),
             RandFlipd(keys=["image", "label"], prob=0.5, spatial_axis=1),
